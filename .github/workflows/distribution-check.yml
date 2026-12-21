@@ -1,0 +1,134 @@
+# Copyright (c) 2020-2021, NVIDIA CORPORATION.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+name: Nemotron documentation and memory replay
+on:
+  push:
+    branches: [codex/claude-mem-fork-ci]
+permissions:
+  contents: read
+jobs:
+  main:
+    name: Build docs
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          ref: 34105a230cd5724a93a24d5646cf961d64e7db38
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
+
+      - name: Install dependencies
+        run: |
+          uv venv
+          uv sync --only-group docs
+
+      - name: Sphinx build
+        run: |
+          source .venv/bin/activate
+          cd docs
+
+          if [ "true" = "true" ]; then
+            echo "Building docs with --fail-on-warning"
+            sphinx-build --fail-on-warning --builder html . _build/html
+          else
+            echo "Building docs without --fail-on-warning"
+            sphinx-build --builder html . _build/html
+          fi
+
+      - name: Sphinx linkcheck
+        run: |
+          source .venv/bin/activate
+          cd docs
+          sphinx-build --builder linkcheck . _build/linkcheck || true
+
+      - name: Check for unknown broken links
+        run: |
+          FALSE_POSITIVES_JSON=docs/broken_links_false_positives.json
+          NEEDS_REVIEW_JSON=docs/broken_links_needing_review.json
+          LINKCHECK_JSON=docs/_build/linkcheck/output.json
+
+          function check_environment {
+            local err=0
+            if ! [ -x "$(command -v jq)" ]; then
+              echo "jq is required but is not found."
+              err=$((err + 1))
+            fi
+            if [ ! -f "${LINKCHECK_JSON}" ]; then
+              echo "Did not find linkcheck output JSON file: ${LINKCHECK_JSON}."
+              err=$((err + 1))
+            fi
+            if [ "${err}" -gt 0 ]; then
+              exit 2
+            fi
+          }
+
+          function check_links {
+            local err=0
+            broken=$(jq -s 'map(select(.status=="broken"))' "$LINKCHECK_JSON")
+            count=$(echo "${broken}" | jq 'length')
+            for i in $(seq 0 $(($count - 1)))
+            do
+              entry=$(echo "${broken}" | jq ".[${i}]")
+              link=$(echo "${entry}" | jq -r '.uri')
+              local false_positive_resp="false"
+              local needs_review_resp="false"
+              if [ -f "${FALSE_POSITIVES_JSON}" ]; then
+                false_positive_resp=$(jq --arg check "${link}" -s 'any(.uri == $check)' < "${FALSE_POSITIVES_JSON}")
+              fi
+              if [ -f "${NEEDS_REVIEW_JSON}" ]; then
+                needs_review_resp=$(jq --arg check "${link}" -s 'any(.uri == $check)' < "${NEEDS_REVIEW_JSON}")
+              fi
+
+              # "false" indicates that the URL did not match any of the URIs in the false positive file.
+              if [[ "false" = "${false_positive_resp}" && "false" = "${needs_review_resp}" ]]; then
+                err=$((err + 1))
+                echo $entry
+              fi
+            done
+
+            if [ "${err}" -gt 0 ]; then
+              echo "Found ${err} broken links that are not in exclusion lists"
+              exit 1
+            fi
+          }
+
+          check_environment
+          check_links
+
+  example:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: 34105a230cd5724a93a24d5646cf961d64e7db38
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+      - name: Run the documented offline example
+        working-directory: use-case-examples/cross-session-memory
+        run: |
+          export CMEM_SOURCE="$(mktemp -d)/claude-mem"
+          git clone --single-branch --branch examples/nemotron-decision-replay \
+            https://github.com/ajsai47/claude-mem.git "$CMEM_SOURCE"
+          git -C "$CMEM_SOURCE" checkout --detach 52b1c96886c26862ff14369e8b83d21a03ec6053
+          npm --prefix "$CMEM_SOURCE" install --ignore-scripts --no-audit --no-fund --no-package-lock
+          bun test
+          bun decisions.ts
+          bun recall.ts
